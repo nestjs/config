@@ -58,7 +58,7 @@ interface PreparedEnv {
   input: Record<string, any>;
   // Variables of the env files
   fileKeys: Set<string>;
-  // Variables that only come from process.env
+  // Variables whose value comes from process.env (not from the env files)
   envOnlyKeys: Set<string>;
   // Predefined variables that are empty, which the env files replace
   replaceableKeys: Set<string>;
@@ -322,10 +322,17 @@ export class ConfigModule {
     // Copy of the validator's input, taken before a "validate" function can
     // mutate it
     const input = { ...config };
-    // Variables that only come from process.env
+    // Variables whose value comes from process.env: the ones no env file
+    // defines, and the predefined ones that take precedence over a different
+    // value of the env file (compared with the file as it is, as the expanded
+    // value of a predefined variable is already the one of process.env)
     const envOnlyKeys = new Set(
       validatePredefined
-        ? Object.keys(env).filter(key => !fileKeys.has(key))
+        ? Object.keys(env).filter(
+            key =>
+              !fileKeys.has(key) ||
+              (predefinedEnv.has(key) && env[key] !== envFileConfig[key]),
+          )
         : [],
     );
     return {
@@ -602,7 +609,12 @@ export class ConfigModule {
       declaredKeys ? declaredKeys.has(key) : hasOwn(output, key);
     const merged: Record<string, any> = {};
     for (const [key, value] of Object.entries(input)) {
-      if (!isDeclared(key) && !excludedKeys.has(key)) {
+      if (isDeclared(key)) {
+        // Replaced by the value from the output below, unless the schema
+        // removed it: "undefined" then keeps ConfigService from looking it up
+        // in process.env, where a predefined variable still has its raw value
+        merged[key] = undefined;
+      } else if (!excludedKeys.has(key)) {
         merged[key] = value;
       }
     }

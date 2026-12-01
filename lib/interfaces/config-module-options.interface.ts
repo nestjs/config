@@ -68,6 +68,8 @@ export interface ConfigModuleOptions<
   /**
    * If "true", process environment variables (process.env) will be ignored and not picked up by the `ConfigService#get` method.
    * Variables declared by the `validationSchema` are still served (validated), even if they come from process.env.
+   * A variable it doesn't declare is served only if its value comes from the .env file, not if a predefined
+   * variable with a different value takes precedence over it.
    * With a `validate` function, whatever it returns is served, so it should only return the variables it validates.
    * @default false
    */

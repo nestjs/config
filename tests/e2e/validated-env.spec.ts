@@ -123,6 +123,69 @@ describe('Validated environment variables', () => {
     },
   );
 
+  it.each([
+    ['zod', z.object({ PORT: z.coerce.number() })],
+    ['joi', Joi.object({ PORT: Joi.number() }).unknown(true)],
+  ])(
+    'should not serve a process.env variable with "skipProcessEnv" when the env file has a placeholder for it (%s)',
+    async (_, validationSchema) => {
+      process.env.CLOUD_SECRET_KEY = 'hunter2';
+      process.env.SESSION_SECRET = 'hunter3';
+      const envFilePath = writeEnvFile('.env', [
+        'PORT=3000',
+        'CLOUD_SECRET_KEY=changeme',
+        'LOG_LEVEL=debug',
+      ]);
+      const configService = await createConfigService({
+        envFilePath,
+        skipProcessEnv: true,
+        validationSchema: validationSchema as StandardSchemaV1,
+      });
+
+      expect(configService.get('CLOUD_SECRET_KEY')).toBeUndefined();
+      expect(configService.get('SESSION_SECRET')).toBeUndefined();
+      expect(configService.get('LOG_LEVEL')).toBe('debug');
+      expect(configService.get('PORT')).toBe(3000);
+    },
+  );
+
+  it('should serve the env file value of a variable with "skipProcessEnv" and "override"', async () => {
+    process.env.CLOUD_SECRET_KEY = 'hunter2';
+    const envFilePath = writeEnvFile('.env', ['CLOUD_SECRET_KEY=from-file']);
+    const configService = await createConfigService({
+      envFilePath,
+      skipProcessEnv: true,
+      override: true,
+      validationSchema: z.object({}),
+    });
+
+    expect(configService.get('CLOUD_SECRET_KEY')).toBe('from-file');
+  });
+
+  it.each([
+    ['strip()', Joi.boolean().strip(), 'true'],
+    ["empty('')", Joi.string().empty(''), ''],
+  ])(
+    'should not serve a predefined variable the schema removes with %s',
+    async (_, rule, value) => {
+      process.env.NODE_ENV = 'production';
+      process.env.DEBUG_ROUTES = value;
+      process.env.ALLOW_INSECURE_COOKIES = 'true';
+      const configService = await createConfigService({
+        ignoreEnvFile: true,
+        validationSchema: Joi.object({
+          ALLOW_INSECURE_COOKIES: Joi.boolean().strip(),
+          DEBUG_ROUTES: rule,
+        }),
+      });
+
+      expect(configService.get('ALLOW_INSECURE_COOKIES')).toBeUndefined();
+      expect(configService.get('DEBUG_ROUTES', 'off')).toBe('off');
+      expect(() => configService.getOrThrow('DEBUG_ROUTES')).toThrow(TypeError);
+      expect(configService.get('NODE_ENV')).toBe('production');
+    },
+  );
+
   it('should keep the values converted by each validated "forRoot"', async () => {
     const appEnvFilePath = writeEnvFile('.env.app', [
       'PORT=4000',
