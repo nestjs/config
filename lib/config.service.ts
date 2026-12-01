@@ -191,7 +191,10 @@ export class ConfigService<
         ? undefined
         : defaultValueOrOptions;
 
-    const validatedEnvValue = this.validatedEnv?.resolve(propertyPath);
+    const validatedEnvValue = this.validatedEnv?.resolve(
+      propertyPath,
+      this._skipProcessEnv,
+    );
     if (validatedEnvValue?.found) {
       // Variable that validation mapped to "undefined", or a path below a
       // validated variable that its value lacks, is not looked up in
@@ -437,7 +440,7 @@ export class ConfigService<
     ) {
       return;
     }
-    const validated = this.validatedEnv?.resolve(root);
+    const validated = this.validatedEnv?.resolve(root, this._skipProcessEnv);
     if (validated?.found && isPlainContainer(validated.value)) {
       this.internalConfig[root as string] = copyContainers(validated.value);
     }
@@ -563,6 +566,6 @@ export class ConfigService<
     if (this.isCacheEnabled) {
       this.setInCacheIfDefined(key as KeyOf<K>, value);
     }
-    this.validatedEnv?.update(key, value);
+    this.validatedEnv?.update(key, value, this._skipProcessEnv);
   }
 }

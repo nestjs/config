@@ -71,6 +71,7 @@ export interface ConfigModuleOptions<
    * A variable it doesn't declare is served only if its value comes from the .env file, not if a predefined
    * variable with a different value takes precedence over it.
    * With a `validate` function, whatever it returns is served, so it should only return the variables it validates.
+   * It applies to the application's `ConfigService`, so also to the variables other `forRoot()` calls validate.
    * @default false
    */
   skipProcessEnv?: boolean;

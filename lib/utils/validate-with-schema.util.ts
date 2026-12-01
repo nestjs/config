@@ -116,11 +116,29 @@ function formatIssues(
 ): string {
   return issues
     .map(issue => {
-      const message = redactValue(issue.message, getIssueValue(issue, config));
+      const message = getRejectedValues(issue, config).reduce<string>(
+        redactValue,
+        issue.message,
+      );
       const path = formatIssuePath(issue.path);
       return path ? `${path}: ${message}` : message;
     })
     .join('\n');
+}
+
+/**
+ * Returns the values a message may quote: the variable as it was given to the
+ * schema, and the value the failing check received. They differ once the
+ * schema has converted the variable (e.g. trimmed it, split it into a list or
+ * parsed it), and only the library knows the latter: Valibot reports it on
+ * the issue as "input" and "received", Zod 3 as "received".
+ */
+function getRejectedValues(
+  issue: StandardSchemaV1.Issue,
+  config: Record<string, any>,
+): unknown[] {
+  const { input, received } = issue as { input?: unknown; received?: unknown };
+  return [getIssueValue(issue, config), input, received];
 }
 
 function getIssueValue(
@@ -142,10 +160,23 @@ function getIssueValue(
  * it), as it may be a secret that only has a typo
  */
 function redactValue(message: string, value: unknown): string {
+  if (typeof value === 'bigint' || Number.isFinite(value)) {
+    // Numbers are not quoted (e.g. Valibot's "received 70000")
+    return message
+      .split(' ')
+      .map(word => (word === String(value) ? REDACTED : word))
+      .join(' ');
+  }
   if (typeof value !== 'string' || value === '') {
     return message;
   }
-  return [JSON.stringify(value), `"${value}"`, `'${value}'`].reduce(
+  const quotedValues = [JSON.stringify(value), `"${value}"`, `'${value}'`];
+  // Valibot's "received" is quoted already, and may be only a part of the
+  // value (e.g. for "startsWith") or describe it (e.g. for "parseJson")
+  if (value.length > 2 && value.startsWith('"') && value.endsWith('"')) {
+    quotedValues.push(value);
+  }
+  return quotedValues.reduce(
     (result, quoted) => result.split(quoted).join(REDACTED),
     message,
   );

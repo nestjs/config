@@ -31,17 +31,15 @@ import {
   StandardSchemaValidationResult,
   validateWithStandardSchema,
 } from './utils/validate-with-schema.util.js';
-import { ValidatedEnv } from './utils/validated-env.util.js';
+import { ValidatedEnv, ValidatedEnvLayer } from './utils/validated-env.util.js';
 
 interface LoadedEnv {
   envFileConfig: Record<string, any>;
   predefinedEnv: Map<string, string | undefined>;
   expandOptions: DotenvExpandOptions;
-  validatedEnv?: {
-    values: Record<string, any>;
-    hiddenKeys: Set<string>;
-    convertedKeys: Set<string>;
-  };
+  // Validated variables (or only the ones an "override" call replaced), for
+  // "ConfigService#get"
+  validatedEnv?: Omit<ValidatedEnvLayer, 'callIndex'>;
 }
 
 type ValidatedConfig = Record<string, any> | undefined;
@@ -60,6 +58,9 @@ interface PreparedEnv {
   fileKeys: Set<string>;
   // Variables whose value comes from process.env (not from the env files)
   envOnlyKeys: Set<string>;
+  // Variables the schema doesn't declare that it serves (filled in by the
+  // validation)
+  undeclaredKeys: Set<string>;
   // Predefined variables that are empty, which the env files replace
   replaceableKeys: Set<string>;
   validatePredefined: boolean;
@@ -343,6 +344,7 @@ export class ConfigModule {
       input,
       fileKeys,
       envOnlyKeys,
+      undeclaredKeys: new Set(),
       replaceableKeys,
       validatePredefined,
     };
@@ -354,7 +356,7 @@ export class ConfigModule {
    */
   private static validateEnv(
     options: ConfigModuleOptions,
-    { config, input, envOnlyKeys }: PreparedEnv,
+    { config, input, envOnlyKeys, undeclaredKeys }: PreparedEnv,
   ): ValidatedConfig | PromiseLike<ValidatedConfig> {
     if (options.validate) {
       return options.validate(config);
@@ -376,6 +378,7 @@ export class ConfigModule {
         getDeclaredKeys(schema),
         // "skipProcessEnv" keeps undeclared variables of process.env out
         options.skipProcessEnv ? envOnlyKeys : new Set(),
+        undeclaredKeys,
       );
     };
     const result = validateWithStandardSchema(
@@ -401,6 +404,8 @@ export class ConfigModule {
       config,
       input,
       fileKeys,
+      envOnlyKeys,
+      undeclaredKeys,
       replaceableKeys,
       validatePredefined,
     }: PreparedEnv,
@@ -409,6 +414,7 @@ export class ConfigModule {
     // "override" replaces the variables of the env file, not the ones only
     // process.env has (which the validator may also have returned)
     const assignableKeys = options.override ? fileKeys : replaceableKeys;
+    const overriddenKeys = options.override ? fileKeys : new Set<string>();
     let validatedEnv: LoadedEnv['validatedEnv'];
     if (isObject(validatedEnvConfig)) {
       const hiddenKeys = new Set<string>();
@@ -420,12 +426,13 @@ export class ConfigModule {
       }
       // Unless predefined variables are validated, "get" returns them as
       // they are, not the different values from the env file that they take
-      // precedence over (unless it skips process.env). With "override", the
-      // variables of the env file are not predefined
-      if (!validatePredefined && !options.skipProcessEnv) {
+      // precedence over (unless the app skips process.env). With "override",
+      // the variables of the env file are not predefined
+      const predefinedKeys = new Set<string>();
+      if (!validatePredefined) {
         for (const [key, value] of predefinedEnv) {
           if (!replaceableKeys.has(key) && value !== input[key]) {
-            hiddenKeys.add(key);
+            predefinedKeys.add(key);
           }
         }
       }
@@ -433,6 +440,11 @@ export class ConfigModule {
         values: validatedEnvConfig,
         hiddenKeys,
         convertedKeys: this.getConvertedKeys(validatedEnvConfig, input),
+        processEnvKeys: new Set(
+          [...undeclaredKeys].filter(key => envOnlyKeys.has(key)),
+        ),
+        predefinedKeys,
+        overriddenKeys,
       };
       this.assignVariablesToProcess(
         validatedEnvConfig,
@@ -442,6 +454,18 @@ export class ConfigModule {
       );
     } else {
       this.assignVariablesToProcess(config, assignableKeys, input);
+      if (options.override) {
+        // Only for the variables it replaced, which the earlier calls'
+        // validated values no longer serve
+        validatedEnv = {
+          values: {},
+          hiddenKeys: new Set(),
+          convertedKeys: new Set(),
+          processEnvKeys: new Set(),
+          predefinedKeys: new Set(),
+          overriddenKeys,
+        };
+      }
     }
     return { envFileConfig, predefinedEnv, expandOptions, validatedEnv };
   }
@@ -479,11 +503,10 @@ export class ConfigModule {
       providers.push({
         provide: VALIDATED_ENV_LOADER,
         useFactory: (host: Record<string | symbol, any>) => {
-          (host[VALIDATED_ENV_PROPNAME] ??= new ValidatedEnv()).add(
-            validatedEnv.values,
-            validatedEnv.hiddenKeys,
-            validatedEnv.convertedKeys,
-          );
+          (host[VALIDATED_ENV_PROPNAME] ??= new ValidatedEnv()).add({
+            ...validatedEnv,
+            callIndex,
+          });
         },
         inject: [CONFIGURATION_TOKEN],
       });
@@ -604,6 +627,8 @@ export class ConfigModule {
     output: Record<string, any>,
     declaredKeys: Set<string> | undefined,
     excludedKeys: Set<string>,
+    // Filled in with the variables of the result the schema doesn't declare
+    undeclaredKeys: Set<string>,
   ): Record<string, any> {
     const isDeclared = (key: string) =>
       declaredKeys ? declaredKeys.has(key) : hasOwn(output, key);
@@ -621,6 +646,11 @@ export class ConfigModule {
     for (const [key, value] of Object.entries(output)) {
       if (isDeclared(key) || !excludedKeys.has(key)) {
         merged[key] = value;
+      }
+    }
+    for (const key of Object.keys(merged)) {
+      if (!isDeclared(key)) {
+        undeclaredKeys.add(key);
       }
     }
     return merged;
