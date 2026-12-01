@@ -28,20 +28,36 @@ const JOI_DEFAULT_MESSAGES = {
 
 const REDACTED = '[redacted]';
 
+export interface StandardSchemaValidationResult {
+  error?: Error;
+  value: Record<string, any>;
+}
+
 /**
- * Validates config using a Standard Schema (e.g. Zod, Arktype).
+ * Validates config using a Standard Schema (e.g. Zod, Arktype). Returns a
+ * promise only if the schema validates asynchronously.
  * @see https://standardschema.dev/
  */
-export async function validateWithStandardSchema(
+export function validateWithStandardSchema(
   schema: StandardSchemaV1,
   config: Record<string, any>,
   options?: StandardSchemaV1.Options,
-): Promise<{ error?: Error; value: Record<string, any> }> {
-  const result = await schema['~standard'].validate(
+): StandardSchemaValidationResult | Promise<StandardSchemaValidationResult> {
+  const result = schema['~standard'].validate(
     config,
     getLibraryOptions(schema, options),
   );
+  return typeof (result as PromiseLike<unknown>)?.then === 'function'
+    ? Promise.resolve(result).then(settled =>
+        toValidationResult(settled, config),
+      )
+    : toValidationResult(result as StandardSchemaV1.Result<unknown>, config);
+}
 
+function toValidationResult(
+  result: StandardSchemaV1.Result<unknown>,
+  config: Record<string, any>,
+): StandardSchemaValidationResult {
   // A falsy "issues" value indicates success, see https://standardschema.dev/
   if (result.issues) {
     return {

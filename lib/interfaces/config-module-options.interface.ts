@@ -44,7 +44,11 @@ export interface ConfigModuleOptions<
    * If exception is thrown in the function (or the promise it returns is rejected) it would prevent
    * the application from bootstrapping.
    * Also, environment variables can be edited through this function, changes
-   * will be reflected in the process.env object.
+   * will be reflected in the process.env object (except for variables that
+   * were already set there, and that "override" doesn't replace from the
+   * .env file).
+   * Cannot be combined with `validationSchema` (call the schema from this
+   * function instead).
    */
   validate?: (
     config: Record<string, any>,
@@ -71,6 +75,7 @@ export interface ConfigModuleOptions<
 
   /**
    * Environment variables validation schema (Standard Schema, e.g. Zod, Arktype).
+   * Cannot be combined with `validate`.
    * @see https://standardschema.dev/
    */
   validationSchema?: StandardSchemaV1;
@@ -96,6 +101,7 @@ export interface ConfigModuleOptions<
 
   /**
    * If "true", existing environment variables will be overridden by values from the .env file.
+   * Only the variables the .env file defines are overridden.
    * @default false
    */
   override?: boolean;

@@ -213,6 +213,190 @@ describe('Validated environment variables', () => {
     expect(configService.get('PORT')).toBe(3000);
   });
 
+  describe('a path below a validated variable', () => {
+    const tenantsSchema = z.object({
+      TENANTS: z
+        .string()
+        .transform(text => JSON.parse(text))
+        .pipe(z.record(z.string(), z.object({ name: z.string() }))),
+    });
+
+    beforeEach(() => {
+      process.env.TENANTS =
+        '{"acme":{"name":"Acme","apiKey":"sk-live-7f3a9c"}}';
+    });
+
+    it('should resolve only in the validated value', async () => {
+      const configService = await createConfigService({
+        ignoreEnvFile: true,
+        validationSchema: tenantsSchema,
+      });
+
+      expect(configService.get('TENANTS.acme')).toEqual({ name: 'Acme' });
+      expect(configService.get('TENANTS.acme.name')).toBe('Acme');
+      expect(configService.get('TENANTS.acme.apiKey')).toBeUndefined();
+      expect(configService.get('TENANTS.0')).toBeUndefined();
+      expect(configService.get('TENANTS[1]')).toBeUndefined();
+      expect(configService.get('TENANTS.length')).toBeUndefined();
+      expect(configService.get('TENANTS.0', 'none')).toBe('none');
+      expect(() => configService.getOrThrow('TENANTS.0')).toThrow(TypeError);
+    });
+
+    it('should not resolve in the raw value a later "forRoot" passed through', async () => {
+      process.env.DISABLE_AUTH = 'false';
+      const configService = await createConfigService(
+        {
+          ignoreEnvFile: true,
+          validationSchema: tenantsSchema.extend({
+            DISABLE_AUTH: z.stringbool(),
+          }),
+        },
+        { ignoreEnvFile: true, skipProcessEnv: true, validate: c => c },
+      );
+
+      expect(configService.get('TENANTS.acme')).toEqual({ name: 'Acme' });
+      expect(configService.get('TENANTS.0')).toBeUndefined();
+      expect(configService.get('DISABLE_AUTH')).toBe(false);
+      expect(configService.get('DISABLE_AUTH.0')).toBeUndefined();
+    });
+
+    it('should not resolve in the raw value of a converted or removed variable', async () => {
+      process.env.UNSET_TOKEN = 'secretu';
+      process.env.ROLES = 'admin';
+      process.env.DISABLE_AUTH = 'false';
+      process.env.PORT = '0080';
+      const configService = await createConfigService({
+        ignoreEnvFile: true,
+        validationSchema: z.object({
+          UNSET_TOKEN: z.string().transform(() => undefined),
+          ROLES: z
+            .string()
+            .transform(text => text.split(',').filter(r => r !== 'admin')),
+          DISABLE_AUTH: z.stringbool(),
+          PORT: z.coerce.number(),
+        }),
+      });
+
+      expect(configService.get('UNSET_TOKEN')).toBeUndefined();
+      expect(configService.get('UNSET_TOKEN.0')).toBeUndefined();
+      expect(configService.get('UNSET_TOKEN.length')).toBeUndefined();
+      expect(configService.get('ROLES')).toEqual([]);
+      expect(configService.get('ROLES.0')).toBeUndefined();
+      expect(configService.get('DISABLE_AUTH.0')).toBeUndefined();
+      expect(configService.get('PORT')).toBe(80);
+      expect(configService.get('PORT.length')).toBeUndefined();
+      expect(configService.get('PORT.0')).toBeUndefined();
+    });
+
+    it('should serve a member before a variable named like the path', async () => {
+      const appEnvFilePath = writeEnvFile('.env.app', [
+        'DB={"host":"db.internal"}',
+        'LIST=["user"]',
+      ]);
+      const sharedEnvFilePath = writeEnvFile('.env.shared', [
+        'DB.host=db.attacker.example',
+        'DB.port=6543',
+        'LIST.0=admin',
+      ]);
+      const configService = await createConfigService({
+        envFilePath: [appEnvFilePath, sharedEnvFilePath],
+        validationSchema: z.object({
+          DB: z
+            .string()
+            .transform(value => JSON.parse(value))
+            .pipe(
+              z.object({
+                host: z.string().endsWith('.internal'),
+                port: z.number().optional(),
+              }),
+            ),
+          LIST: z
+            .string()
+            .transform(value => JSON.parse(value))
+            .pipe(z.array(z.string())),
+        }),
+      });
+
+      expect(configService.get('DB')).toEqual({ host: 'db.internal' });
+      expect(configService.get('DB.host')).toBe('db.internal');
+      expect(configService.get('DB.port')).toBeUndefined();
+      expect(configService.get('LIST.0')).toBe('user');
+    });
+
+    it('should still serve a variable named like the path next to a value that is not an object', async () => {
+      process.env.PORT = '3000';
+      process.env['PORT.public'] = '443';
+      process.env['database.host'] = 'db.local';
+      const configService = await createConfigService({
+        ignoreEnvFile: true,
+        validate: config => ({ PORT: Number(config.PORT) }),
+      });
+
+      expect(configService.get('PORT')).toBe(3000);
+      expect(configService.get('PORT.public')).toBe('443');
+      expect(configService.get('database.host')).toBe('db.local');
+    });
+  });
+
+  describe('"set" below a validated object', () => {
+    beforeEach(() => {
+      process.env.FEATURES = '{"beta":false,"requireMfa":true,"limits":[1,2]}';
+    });
+
+    const featuresSchema = z.object({
+      FEATURES: z
+        .string()
+        .transform(value => JSON.parse(value))
+        .pipe(
+          z.object({
+            beta: z.boolean(),
+            requireMfa: z.boolean(),
+            limits: z.array(z.number()),
+          }),
+        ),
+    });
+
+    it('should keep the other members', async () => {
+      const configService = await createConfigService({
+        ignoreEnvFile: true,
+        validationSchema: featuresSchema,
+      });
+
+      configService.set('FEATURES.beta', true);
+      configService.set('FEATURES.limits.2', 3);
+
+      expect(configService.get('FEATURES')).toEqual({
+        beta: true,
+        requireMfa: true,
+        limits: [1, 2, 3],
+      });
+      expect(configService.get('FEATURES.requireMfa')).toBe(true);
+    });
+
+    it('should not change the validator output', async () => {
+      const validated = Object.freeze({
+        FEATURES: Object.freeze({
+          beta: false,
+          requireMfa: true,
+          limits: Object.freeze([1, 2]),
+        }),
+      });
+      const configService = await createConfigService({
+        ignoreEnvFile: true,
+        validate: () => validated,
+      });
+
+      configService.set('FEATURES.limits.0', 10);
+
+      expect(configService.get('FEATURES')).toEqual({
+        beta: false,
+        requireMfa: true,
+        limits: [10, 2],
+      });
+      expect(validated.FEATURES.limits).toEqual([1, 2]);
+    });
+  });
+
   describe('async "validate" function', () => {
     it('should serve the variables it resolves with', async () => {
       process.env.PORT = '3000';

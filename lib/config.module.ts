@@ -11,6 +11,7 @@ import { ConfigHostModule } from './config-host.module.js';
 import {
   CONFIGURATION_LOADED,
   CONFIGURATION_LOADER,
+  CONFIGURATION_MODULE_ID,
   CONFIGURATION_SERVICE_TOKEN,
   CONFIGURATION_TOKEN,
   VALIDATED_ENV_LOADER,
@@ -20,12 +21,14 @@ import { ConfigService } from './config.service.js';
 import { ConfigFactory, ConfigModuleOptions } from './interfaces/index.js';
 import { ConfigFactoryKeyHost, getDefaultParser } from './utils/index.js';
 import { createConfigProvider } from './utils/create-config-factory.util.js';
+import { isEnvVariableName } from './utils/env-variable-name.util.js';
 import { getRegistrationToken } from './utils/get-registration-token.util.js';
 import { mergeConfigObject } from './utils/merge-configs.util.js';
 import { hasOwn } from './utils/property-path.util.js';
 import { readEnvFiles } from './utils/read-env-files.util.js';
 import {
   getDeclaredKeys,
+  StandardSchemaValidationResult,
   validateWithStandardSchema,
 } from './utils/validate-with-schema.util.js';
 import { ValidatedEnv } from './utils/validated-env.util.js';
@@ -39,6 +42,35 @@ interface LoadedEnv {
     hiddenKeys: Set<string>;
     convertedKeys: Set<string>;
   };
+}
+
+type ValidatedConfig = Record<string, any> | undefined;
+
+// What "forRoot" read before validation, to validate and assign it
+interface PreparedEnv {
+  envFileConfig: Record<string, any>;
+  predefinedEnv: Map<string, string | undefined>;
+  expandOptions: DotenvExpandOptions;
+  // The validator's input
+  config: Record<string, any>;
+  // Copy of the validator's input, taken before a "validate" function can
+  // mutate it
+  input: Record<string, any>;
+  // Variables of the env files
+  fileKeys: Set<string>;
+  // Variables that only come from process.env
+  envOnlyKeys: Set<string>;
+  // Predefined variables that are empty, which the env files replace
+  replaceableKeys: Set<string>;
+  validatePredefined: boolean;
+}
+
+function isPromiseLike<T>(value: unknown): value is PromiseLike<T> {
+  return (
+    (typeof value === 'object' || typeof value === 'function') &&
+    value !== null &&
+    typeof (value as PromiseLike<T>).then === 'function'
+  );
 }
 
 // Name under which "expandVariables" passes the value a variable had before
@@ -90,8 +122,21 @@ export class ConfigModule {
   // Variables that "forRoot" (or "ConfigService#set") wrote to process.env,
   // with the value they were given
   private static readonly loadedEnv = new Map<string, string | undefined>();
+  // Variables that "forRoot" wrote to process.env as converted (or added) by
+  // its validator, with the value it wrote, the input it was converted from
+  // (none for one the validator added) and the validator
+  private static readonly convertedEnv = new Map<
+    string,
+    { value: string; input: string | undefined; validator: unknown }
+  >();
   // Number of "forRoot" calls so far, which orders their env files
   private static forRootCalls = 0;
+  // Id of the modules "forFeature" returned for a factory, and their number
+  private static readonly featureIds = new WeakMap<ConfigFactory, string>();
+  private static forFeatureFactories = 0;
+  // Settles once the last "forRoot" call that waits for its validator (or for
+  // an earlier call) has assigned its variables to process.env
+  private static unfinishedEnvLoad?: Promise<void>;
 
   /**
    * Loads environment variables based on the "ignoreEnvFile" flag and "envFilePath" value.
@@ -102,7 +147,7 @@ export class ConfigModule {
     options: ConfigModuleOptions = {},
   ): Promise<DynamicModule> {
     const callIndex = this.forRootCalls++;
-    const loadingEnv = this.loadEnv(options);
+    const loadingEnv = Promise.resolve(this.loadEnvInOrder(options));
     this.pendingEnvLoads.add(loadingEnv);
     let loadedEnv: LoadedEnv;
     try {
@@ -139,11 +184,20 @@ export class ConfigModule {
       ],
     };
 
+    let featureId = this.featureIds.get(config);
+    if (featureId === undefined) {
+      featureId = `forFeature:${this.forFeatureFactories++}`;
+      this.featureIds.set(config, featureId);
+    }
+
     return {
       module: ConfigModule,
       providers: [
         configProvider,
         serviceProvider,
+        // The same factory is one module, different ones are not merged (see
+        // "createDynamicModule")
+        { provide: CONFIGURATION_MODULE_ID, useValue: featureId },
         {
           provide: CONFIGURATION_LOADER,
           useFactory: (
@@ -159,22 +213,63 @@ export class ConfigModule {
     };
   }
 
-  private static async loadEnv(
+  /**
+   * Loads the env files of a "forRoot" call once the earlier calls that are
+   * still waiting for their validator have assigned their variables to
+   * process.env. Otherwise this call would read process.env without them,
+   * and assign its own first. A call that waits for nothing loads at once.
+   */
+  private static loadEnvInOrder(
     options: ConfigModuleOptions,
-  ): Promise<LoadedEnv> {
+  ): LoadedEnv | Promise<LoadedEnv> {
+    const previous = this.unfinishedEnvLoad;
+    const loading = previous
+      ? previous.then(() => this.loadEnv(options))
+      : this.loadEnv(options);
+    if (isPromiseLike(loading)) {
+      // Settles either way: a call that fails doesn't stop the next ones
+      const settled = loading.then(
+        () => undefined,
+        () => undefined,
+      );
+      this.unfinishedEnvLoad = settled;
+      void settled.then(() => {
+        if (this.unfinishedEnvLoad === settled) {
+          this.unfinishedEnvLoad = undefined;
+        }
+      });
+    }
+    return loading;
+  }
+
+  /**
+   * Loads, validates and assigns to process.env the variables of a "forRoot"
+   * call. Returns a promise only if the validator does (so a call without
+   * one assigns its variables before "forRoot" returns).
+   */
+  private static loadEnv(
+    options: ConfigModuleOptions,
+  ): LoadedEnv | Promise<LoadedEnv> {
+    const prepared = this.prepareEnv(options);
+    const validating = this.validateEnv(options, prepared);
+    return isPromiseLike<ValidatedConfig>(validating)
+      ? Promise.resolve(validating).then(validatedEnvConfig =>
+          this.assignEnv(options, prepared, validatedEnvConfig),
+        )
+      : this.assignEnv(options, prepared, validating);
+  }
+
+  private static prepareEnv(options: ConfigModuleOptions): PreparedEnv {
+    // Only one of them would run, and the other would be skipped silently
+    if (options.validate && options.validationSchema) {
+      throw new Error(
+        'The "validate" and "validationSchema" options of "ConfigModule.forRoot()" cannot be used together',
+      );
+    }
     const envFilePaths = Array.isArray(options.envFilePath)
       ? options.envFilePath
       : [options.envFilePath || resolve(process.cwd(), '.env')];
     const parser = options.parser ?? getDefaultParser();
-    // Variable that still has the value an earlier "forRoot" loaded is not
-    // predefined (e.g. app bootstrapped again in the same process)
-    const predefinedEnv = new Map(
-      options.override
-        ? []
-        : Object.entries(process.env).filter(
-            ([key, value]) => this.loadedEnv.get(key) !== value,
-          ),
-    );
     const expandOptions: DotenvExpandOptions =
       typeof options.expandVariables === 'object'
         ? options.expandVariables
@@ -183,12 +278,32 @@ export class ConfigModule {
     const envFileConfig = options.ignoreEnvFile
       ? {}
       : readEnvFiles(envFilePaths, parser);
+    // Variable that still has the value an earlier "forRoot" loaded is not
+    // predefined (e.g. app bootstrapped again in the same process), and
+    // neither is one that "override" replaces with the env file's value
+    const predefinedEnv = new Map(
+      Object.entries(process.env).filter(
+        ([key, value]) =>
+          this.loadedEnv.get(key) !== value &&
+          !(options.override && hasOwn(envFileConfig, key)),
+      ),
+    );
+    // What this call reads from process.env (see "getUnconvertedEnv")
+    const unconvertedEnv = this.getUnconvertedEnv(
+      options.validate ?? options.validationSchema,
+      envFileConfig,
+    );
     let config: Record<string, any> = { ...envFileConfig };
     // Predefined variable that is empty is replaced by the expanded value from
     // the env file, same as in dotenv-expand
     let replaceableKeys = new Set<string>();
     if (options.expandVariables) {
-      config = this.expandVariables(config, expandOptions, options.override);
+      config = this.expandVariables(
+        config,
+        expandOptions,
+        unconvertedEnv,
+        options.override,
+      );
       replaceableKeys = new Set(
         options.override
           ? []
@@ -196,7 +311,7 @@ export class ConfigModule {
       );
     }
     const fileKeys = new Set(Object.keys(config));
-    const env: Record<string, string | undefined> = { ...process.env };
+    const env = { ...unconvertedEnv };
     replaceableKeys.forEach(key => delete env[key]);
 
     const validatePredefined =
@@ -213,30 +328,80 @@ export class ConfigModule {
         ? Object.keys(env).filter(key => !fileKeys.has(key))
         : [],
     );
+    return {
+      envFileConfig,
+      predefinedEnv,
+      expandOptions,
+      config,
+      input,
+      fileKeys,
+      envOnlyKeys,
+      replaceableKeys,
+      validatePredefined,
+    };
+  }
 
-    let validatedEnvConfig: Record<string, any> | undefined = undefined;
+  /**
+   * Runs the validator of a "forRoot" call. Returns a promise only if the
+   * validator does.
+   */
+  private static validateEnv(
+    options: ConfigModuleOptions,
+    { config, input, envOnlyKeys }: PreparedEnv,
+  ): ValidatedConfig | PromiseLike<ValidatedConfig> {
     if (options.validate) {
-      validatedEnvConfig = await options.validate(config);
-    } else if (options.validationSchema) {
-      const { error, value: validatedConfig } =
-        await validateWithStandardSchema(
-          options.validationSchema,
-          config,
-          options.validationOptions,
-        );
-
+      return options.validate(config);
+    }
+    const schema = options.validationSchema;
+    if (!schema) {
+      return undefined;
+    }
+    const mergeResult = ({
+      error,
+      value: validatedConfig,
+    }: StandardSchemaValidationResult) => {
       if (error) {
         throw new Error(`Config validation error: ${error.message}`);
       }
-      validatedEnvConfig = this.mergeUndeclaredVariables(
+      return this.mergeUndeclaredVariables(
         input,
         validatedConfig,
-        getDeclaredKeys(options.validationSchema),
+        getDeclaredKeys(schema),
         // "skipProcessEnv" keeps undeclared variables of process.env out
         options.skipProcessEnv ? envOnlyKeys : new Set(),
       );
-    }
+    };
+    const result = validateWithStandardSchema(
+      schema,
+      config,
+      options.validationOptions,
+    );
+    return isPromiseLike(result)
+      ? Promise.resolve(result).then(mergeResult)
+      : mergeResult(result);
+  }
 
+  /**
+   * Assigns the variables of a "forRoot" call to process.env, once they have
+   * been validated
+   */
+  private static assignEnv(
+    options: ConfigModuleOptions,
+    {
+      envFileConfig,
+      predefinedEnv,
+      expandOptions,
+      config,
+      input,
+      fileKeys,
+      replaceableKeys,
+      validatePredefined,
+    }: PreparedEnv,
+    validatedEnvConfig: ValidatedConfig,
+  ): LoadedEnv {
+    // "override" replaces the variables of the env file, not the ones only
+    // process.env has (which the validator may also have returned)
+    const assignableKeys = options.override ? fileKeys : replaceableKeys;
     let validatedEnv: LoadedEnv['validatedEnv'];
     if (isObject(validatedEnvConfig)) {
       const hiddenKeys = new Set<string>();
@@ -248,8 +413,9 @@ export class ConfigModule {
       }
       // Unless predefined variables are validated, "get" returns them as
       // they are, not the different values from the env file that they take
-      // precedence over (unless it skips process.env)
-      if (!validatePredefined && !options.override && !options.skipProcessEnv) {
+      // precedence over (unless it skips process.env). With "override", the
+      // variables of the env file are not predefined
+      if (!validatePredefined && !options.skipProcessEnv) {
         for (const [key, value] of predefinedEnv) {
           if (!replaceableKeys.has(key) && value !== input[key]) {
             hiddenKeys.add(key);
@@ -263,11 +429,12 @@ export class ConfigModule {
       };
       this.assignVariablesToProcess(
         validatedEnvConfig,
-        options.override,
-        replaceableKeys,
+        assignableKeys,
+        input,
+        options.validate ?? options.validationSchema,
       );
     } else {
-      this.assignVariablesToProcess(config, options.override, replaceableKeys);
+      this.assignVariablesToProcess(config, assignableKeys, input);
     }
     return { envFileConfig, predefinedEnv, expandOptions, validatedEnv };
   }
@@ -356,7 +523,11 @@ export class ConfigModule {
       module: ConfigModule,
       global: options.isGlobal,
       imports: [ConfigLoadedModule],
-      providers,
+      providers: [
+        ...providers,
+        // Not a factory: "deep-hash" sees only the source text of functions
+        { provide: CONFIGURATION_MODULE_ID, useValue: `forRoot:${callIndex}` },
+      ],
       exports: [ConfigService, ...configProviderTokens],
     };
   }
@@ -370,13 +541,14 @@ export class ConfigModule {
   private static expandVariables(
     config: Record<string, any>,
     expandOptions: DotenvExpandOptions,
+    unconvertedEnv: Record<string, string | undefined>,
     override?: boolean,
   ): Record<string, any> {
     // "dotenv-expand" writes the expanded values to "processEnv". Unless the
     // options name a target, it gets a copy of process.env: the values are
     // assigned to process.env once they have been validated
     const target = expandOptions.processEnv;
-    const processEnv: Record<string, any> = { ...(target ?? process.env) };
+    const processEnv: Record<string, any> = { ...(target ?? unconvertedEnv) };
     if (override) {
       // "dotenv-expand" gives precedence to the values that are already
       // present in "processEnv" over the ones parsed from the file, which
@@ -391,7 +563,13 @@ export class ConfigModule {
         if (typeof config[key] !== 'string' || previousValue === undefined) {
           continue;
         }
-        const alias = `${PREVIOUS_VALUE_PREFIX}${key}`;
+        // A name nothing else uses: a variable of the files (or of the
+        // environment) named like it would otherwise replace the previous
+        // value, or be replaced by it
+        let alias = `${PREVIOUS_VALUE_PREFIX}${key}`;
+        while (hasOwn(config, alias) || hasOwn(processEnv, alias)) {
+          alias = `_${alias}`;
+        }
         const value = this.renameSelfReferences(config[key], key, alias);
         if (value !== config[key]) {
           config[key] = value;
@@ -478,22 +656,65 @@ export class ConfigModule {
     return renamed;
   }
 
+  /**
+   * Returns a copy of process.env in which a variable that still has the
+   * value a validator converted it to (written by an earlier "forRoot") has
+   * the value it was converted from, if this call validates that value with
+   * the same validator or its own env file defines the same value. It then
+   * converts the same input again, instead of converting the output (e.g.
+   * "/api/v1" to "/api/v1/v1"), and another validator never gets a value the
+   * earlier one replaced (e.g. clamped). A variable the validator added (e.g.
+   * a default) is left out when the same validator runs again, so that it
+   * adds it again.
+   */
+  private static getUnconvertedEnv(
+    validator: unknown,
+    envFileConfig: Record<string, unknown>,
+  ): Record<string, string | undefined> {
+    const env: Record<string, string | undefined> = { ...process.env };
+    for (const [key, converted] of this.convertedEnv) {
+      if (env[key] !== converted.value) {
+        continue;
+      }
+      const isSameValidator = !!validator && converted.validator === validator;
+      if (converted.input === undefined) {
+        if (isSameValidator) {
+          delete env[key];
+        }
+      } else if (
+        isSameValidator ||
+        (hasOwn(envFileConfig, key) && envFileConfig[key] === converted.input)
+      ) {
+        env[key] = converted.input;
+      }
+    }
+    return env;
+  }
+
+  /**
+   * Assigns the variables that are not in process.env yet, and the
+   * "replaceable" ones (e.g. the variables of the env file with "override")
+   */
   private static assignVariablesToProcess(
     config: Record<string, unknown>,
-    override?: boolean,
-    replaceableKeys = new Set<string>(),
+    replaceableKeys: Set<string>,
+    input: Record<string, unknown>,
+    validator?: unknown,
   ): void {
     if (!isObject(config)) {
       return;
     }
-    const keys = override
-      ? Object.keys(config)
-      : Object.keys(config).filter(
-          key => !(key in process.env) || replaceableKeys.has(key),
-        );
+    const keys = Object.keys(config).filter(
+      key => !(key in process.env) || replaceableKeys.has(key),
+    );
 
     keys.forEach(key => {
       const value = config[key];
+      // A name process.env can't hold as is (e.g. "A\0B", returned by a
+      // "validate" function) would assign another variable
+      if (!isEnvVariableName(key)) {
+        return;
+      }
       if (typeof value === 'string') {
         process.env[key] = value;
       } else if (typeof value === 'boolean' || typeof value === 'number') {
@@ -501,7 +722,24 @@ export class ConfigModule {
       } else {
         return;
       }
-      this.loadedEnv.set(key, process.env[key]);
+      const written = process.env[key]!;
+      this.loadedEnv.set(key, written);
+      const original = input[key];
+      if (typeof original === 'string' && original !== written) {
+        this.convertedEnv.set(key, {
+          value: written,
+          input: original,
+          validator,
+        });
+      } else if (original === undefined && validator) {
+        this.convertedEnv.set(key, {
+          value: written,
+          input: undefined,
+          validator,
+        });
+      } else {
+        this.convertedEnv.delete(key);
+      }
     });
   }
 

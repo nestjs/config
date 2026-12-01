@@ -185,4 +185,67 @@ describe('Environment variables override with expanded variables', () => {
       delete process.env.DEPENDS_ON_SELF_REF;
     }
   });
+
+  describe('when a variable is named like the previous value of a self-reference', () => {
+    const aliasName = 'NESTJS_CONFIG_PREVIOUS_VALUE_OF_AUTH_MODE';
+    const selfReferencePath = fileURLToPath(
+      new URL('.env.override-expand-alias-self', import.meta.url),
+    );
+    const aliasPath = fileURLToPath(
+      new URL('.env.override-expand-alias-name', import.meta.url),
+    );
+
+    beforeEach(() => {
+      process.env.AUTH_MODE = 'strict';
+      fs.writeFileSync(selfReferencePath, 'AUTH_MODE=${AUTH_MODE:-disabled}');
+      fs.writeFileSync(aliasPath, `${aliasName}=from_file`);
+    });
+
+    afterEach(() => {
+      fs.rmSync(selfReferencePath, { force: true });
+      fs.rmSync(aliasPath, { force: true });
+      delete process.env.AUTH_MODE;
+      delete process.env[aliasName];
+    });
+
+    async function loadAuthMode(envFilePath: string[]) {
+      const moduleRef = await Test.createTestingModule({
+        imports: [
+          ConfigModule.forRoot({
+            envFilePath,
+            expandVariables: true,
+            override: true,
+          }),
+        ],
+      }).compile();
+      return moduleRef.get(ConfigService);
+    }
+
+    it('should keep the previous value when a later env file defines it', async () => {
+      const configService = await loadAuthMode([selfReferencePath, aliasPath]);
+
+      expect(configService.get('AUTH_MODE')).toBe('strict');
+      expect(configService.get(aliasName)).toBe('from_file');
+    });
+
+    it('should keep the previous value when an earlier env file defines it', async () => {
+      const configService = await loadAuthMode([aliasPath, selfReferencePath]);
+
+      expect(configService.get('AUTH_MODE')).toBe('strict');
+      expect(configService.get(aliasName)).toBe('from_file');
+    });
+
+    it('should not replace a predefined variable of that name', async () => {
+      fs.writeFileSync(
+        selfReferencePath,
+        `AUTH_MODE=\${AUTH_MODE:-disabled}\nUSES_ALIAS=\${${aliasName}}`,
+      );
+      process.env[aliasName] = 'predefined';
+      const configService = await loadAuthMode([selfReferencePath]);
+
+      expect(configService.get('AUTH_MODE')).toBe('strict');
+      expect(configService.get('USES_ALIAS')).toBe('predefined');
+      expect(process.env[aliasName]).toBe('predefined');
+    });
+  });
 });
