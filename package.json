@@ -55,7 +55,7 @@
     "@types/node": "26.6.11",
     "husky": "9.1.7",
     "joi": "18.3.2",
-    "lint-staged": "17.6.3",
+    "lint-staged": "17.7.0",
     "oxlint": "1.96.0",
     "prettier": "3.10.2",
     "reflect-metadata": "0.2.2",
