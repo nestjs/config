@@ -4,6 +4,8 @@ import * as fs from 'fs';
 import Joi from 'joi';
 import { tmpdir } from 'os';
 import { join } from 'path';
+import * as v from 'valibot';
+import { z as z3 } from 'zod/v3';
 import { z } from 'zod/v4';
 import {
   ConfigModule,
@@ -123,6 +125,239 @@ describe('Validated environment variables', () => {
     },
   );
 
+  it.each([
+    ['zod', z.object({ PORT: z.coerce.number() })],
+    ['joi', Joi.object({ PORT: Joi.number() }).unknown(true)],
+  ])(
+    'should not serve a process.env variable with "skipProcessEnv" when the env file has a placeholder for it (%s)',
+    async (_, validationSchema) => {
+      process.env.CLOUD_SECRET_KEY = 'hunter2';
+      process.env.SESSION_SECRET = 'hunter3';
+      const envFilePath = writeEnvFile('.env', [
+        'PORT=3000',
+        'CLOUD_SECRET_KEY=changeme',
+        'LOG_LEVEL=debug',
+      ]);
+      const configService = await createConfigService({
+        envFilePath,
+        skipProcessEnv: true,
+        validationSchema: validationSchema as StandardSchemaV1,
+      });
+
+      expect(configService.get('CLOUD_SECRET_KEY')).toBeUndefined();
+      expect(configService.get('SESSION_SECRET')).toBeUndefined();
+      expect(configService.get('LOG_LEVEL')).toBe('debug');
+      expect(configService.get('PORT')).toBe(3000);
+    },
+  );
+
+  describe('a later "forRoot" call with "override"', () => {
+    let defaultsEnvFilePath: string;
+    let deploymentEnvFilePath: string;
+
+    beforeEach(() => {
+      defaultsEnvFilePath = writeEnvFile('.env.defaults', [
+        'AUTH_REQUIRED=false',
+        'HTTP_PORT=4000',
+      ]);
+      deploymentEnvFilePath = writeEnvFile('.env.deployment', [
+        'AUTH_REQUIRED=true',
+        'HTTP_PORT=5000',
+      ]);
+    });
+
+    it.each<
+      [string, Partial<ConfigModuleOptions>, Partial<ConfigModuleOptions>]
+    >([
+      [
+        'same schema',
+        {
+          validationSchema: z.object({
+            AUTH_REQUIRED: z.enum(['true', 'false']),
+          }),
+        },
+        {
+          validationSchema: z.object({
+            AUTH_REQUIRED: z.enum(['true', 'false']),
+          }),
+        },
+      ],
+      ['pass-through "validate"', { validate: c => c }, { validate: c => c }],
+      ['no validator in the later call', { validate: c => c }, {}],
+    ])(
+      'should serve the value it replaced (%s)',
+      async (_, defaultsOptions, deploymentOptions) => {
+        const configService = await createConfigService(
+          { envFilePath: defaultsEnvFilePath, ...defaultsOptions },
+          {
+            envFilePath: deploymentEnvFilePath,
+            override: true,
+            ...deploymentOptions,
+          },
+        );
+
+        expect(process.env.AUTH_REQUIRED).toBe('true');
+        expect(configService.get('AUTH_REQUIRED')).toBe('true');
+      },
+    );
+
+    it('should serve the value it replaced and converted', async () => {
+      const validationSchema = z.object({ HTTP_PORT: z.coerce.number() });
+      const configService = await createConfigService(
+        { envFilePath: defaultsEnvFilePath, validationSchema },
+        {
+          envFilePath: deploymentEnvFilePath,
+          override: true,
+          validationSchema,
+        },
+      );
+
+      expect(configService.get('HTTP_PORT')).toBe(5000);
+    });
+
+    it('should serve the value it replaced whatever the order of the imports', async () => {
+      const validationSchema = z.object({ HTTP_PORT: z.coerce.number() });
+      const defaults = ConfigModule.forRoot({
+        envFilePath: defaultsEnvFilePath,
+        validationSchema,
+      });
+      const deployment = ConfigModule.forRoot({
+        envFilePath: deploymentEnvFilePath,
+        override: true,
+        validationSchema,
+      });
+      const moduleRef = await Test.createTestingModule({
+        imports: [deployment, defaults],
+      }).compile();
+
+      expect(moduleRef.get(ConfigService).get('HTTP_PORT')).toBe(5000);
+    });
+
+    it('should keep serving the earlier value of a variable it does not define', async () => {
+      const otherEnvFilePath = writeEnvFile('.env.other', ['LOG_LEVEL=info']);
+      const configService = await createConfigService(
+        {
+          envFilePath: defaultsEnvFilePath,
+          validationSchema: z.object({ HTTP_PORT: z.coerce.number() }),
+        },
+        { envFilePath: otherEnvFilePath, override: true },
+      );
+
+      expect(configService.get('HTTP_PORT')).toBe(4000);
+      expect(configService.get('LOG_LEVEL')).toBe('info');
+    });
+  });
+
+  describe('"skipProcessEnv" and another "forRoot" call', () => {
+    const appOptions: ConfigModuleOptions = {
+      ignoreEnvFile: true,
+      skipProcessEnv: true,
+      validationSchema: z.object({ APP_NAME: z.string().optional() }),
+    };
+    const libraryOptions: ConfigModuleOptions = {
+      ignoreEnvFile: true,
+      validationSchema: Joi.object({ MAIL_FROM: Joi.string() }),
+    };
+
+    beforeEach(() => {
+      process.env.CLOUD_SECRET_KEY = 'hunter2';
+      process.env.MAIL_FROM = 'noreply@example.com';
+    });
+
+    it.each([
+      ['app first', [appOptions, libraryOptions]],
+      ['library first', [libraryOptions, appOptions]],
+      [
+        'app without a schema',
+        [{ ignoreEnvFile: true, skipProcessEnv: true }, libraryOptions],
+      ],
+    ])(
+      'should not serve the variables of process.env the other call does not declare (%s)',
+      async (_, optionsList) => {
+        const configService = await createConfigService(
+          ...(optionsList as ConfigModuleOptions[]),
+        );
+
+        expect(configService.get('CLOUD_SECRET_KEY', 'none')).toBe('none');
+        expect(configService.get('MAIL_FROM')).toBe('noreply@example.com');
+      },
+    );
+
+    it('should still serve them without "skipProcessEnv"', async () => {
+      const configService = await createConfigService(
+        { ...appOptions, skipProcessEnv: false },
+        libraryOptions,
+      );
+
+      expect(configService.get('CLOUD_SECRET_KEY')).toBe('hunter2');
+    });
+
+    it('should serve the validated env file value of a call that does not validate predefined variables', async () => {
+      process.env.DEPLOY_MODE = 'from-environment';
+      const envFilePath = writeEnvFile('.env', ['DEPLOY_MODE=from-file']);
+      const configService = await createConfigService(libraryOptions, {
+        envFilePath,
+        skipProcessEnv: true,
+        validatePredefined: false,
+        validationSchema: z.object({ DEPLOY_MODE: z.literal('from-file') }),
+      });
+
+      expect(configService.get('DEPLOY_MODE')).toBe('from-file');
+    });
+
+    it('should serve the env file value of another call that does not validate predefined variables', async () => {
+      process.env.RUNTIME_ENV = 'production';
+      const envFilePath = writeEnvFile('.env', ['RUNTIME_ENV=development']);
+      const configService = await createConfigService(
+        { ignoreEnvFile: true, skipProcessEnv: true },
+        {
+          envFilePath,
+          validatePredefined: false,
+          validationSchema: z.object({ RUNTIME_ENV: z.string() }),
+        },
+      );
+
+      expect(configService.get('RUNTIME_ENV')).toBe('development');
+    });
+  });
+
+  it('should serve the env file value of a variable with "skipProcessEnv" and "override"', async () => {
+    process.env.CLOUD_SECRET_KEY = 'hunter2';
+    const envFilePath = writeEnvFile('.env', ['CLOUD_SECRET_KEY=from-file']);
+    const configService = await createConfigService({
+      envFilePath,
+      skipProcessEnv: true,
+      override: true,
+      validationSchema: z.object({}),
+    });
+
+    expect(configService.get('CLOUD_SECRET_KEY')).toBe('from-file');
+  });
+
+  it.each([
+    ['strip()', Joi.boolean().strip(), 'true'],
+    ["empty('')", Joi.string().empty(''), ''],
+  ])(
+    'should not serve a predefined variable the schema removes with %s',
+    async (_, rule, value) => {
+      process.env.NODE_ENV = 'production';
+      process.env.DEBUG_ROUTES = value;
+      process.env.ALLOW_INSECURE_COOKIES = 'true';
+      const configService = await createConfigService({
+        ignoreEnvFile: true,
+        validationSchema: Joi.object({
+          ALLOW_INSECURE_COOKIES: Joi.boolean().strip(),
+          DEBUG_ROUTES: rule,
+        }),
+      });
+
+      expect(configService.get('ALLOW_INSECURE_COOKIES')).toBeUndefined();
+      expect(configService.get('DEBUG_ROUTES', 'off')).toBe('off');
+      expect(() => configService.getOrThrow('DEBUG_ROUTES')).toThrow(TypeError);
+      expect(configService.get('NODE_ENV')).toBe('production');
+    },
+  );
+
   it('should keep the values converted by each validated "forRoot"', async () => {
     const appEnvFilePath = writeEnvFile('.env.app', [
       'PORT=4000',
@@ -213,6 +448,190 @@ describe('Validated environment variables', () => {
     expect(configService.get('PORT')).toBe(3000);
   });
 
+  describe('a path below a validated variable', () => {
+    const tenantsSchema = z.object({
+      TENANTS: z
+        .string()
+        .transform(text => JSON.parse(text))
+        .pipe(z.record(z.string(), z.object({ name: z.string() }))),
+    });
+
+    beforeEach(() => {
+      process.env.TENANTS =
+        '{"acme":{"name":"Acme","apiKey":"sk-live-7f3a9c"}}';
+    });
+
+    it('should resolve only in the validated value', async () => {
+      const configService = await createConfigService({
+        ignoreEnvFile: true,
+        validationSchema: tenantsSchema,
+      });
+
+      expect(configService.get('TENANTS.acme')).toEqual({ name: 'Acme' });
+      expect(configService.get('TENANTS.acme.name')).toBe('Acme');
+      expect(configService.get('TENANTS.acme.apiKey')).toBeUndefined();
+      expect(configService.get('TENANTS.0')).toBeUndefined();
+      expect(configService.get('TENANTS[1]')).toBeUndefined();
+      expect(configService.get('TENANTS.length')).toBeUndefined();
+      expect(configService.get('TENANTS.0', 'none')).toBe('none');
+      expect(() => configService.getOrThrow('TENANTS.0')).toThrow(TypeError);
+    });
+
+    it('should not resolve in the raw value a later "forRoot" passed through', async () => {
+      process.env.DISABLE_AUTH = 'false';
+      const configService = await createConfigService(
+        {
+          ignoreEnvFile: true,
+          validationSchema: tenantsSchema.extend({
+            DISABLE_AUTH: z.stringbool(),
+          }),
+        },
+        { ignoreEnvFile: true, skipProcessEnv: true, validate: c => c },
+      );
+
+      expect(configService.get('TENANTS.acme')).toEqual({ name: 'Acme' });
+      expect(configService.get('TENANTS.0')).toBeUndefined();
+      expect(configService.get('DISABLE_AUTH')).toBe(false);
+      expect(configService.get('DISABLE_AUTH.0')).toBeUndefined();
+    });
+
+    it('should not resolve in the raw value of a converted or removed variable', async () => {
+      process.env.UNSET_TOKEN = 'secretu';
+      process.env.ROLES = 'admin';
+      process.env.DISABLE_AUTH = 'false';
+      process.env.PORT = '0080';
+      const configService = await createConfigService({
+        ignoreEnvFile: true,
+        validationSchema: z.object({
+          UNSET_TOKEN: z.string().transform(() => undefined),
+          ROLES: z
+            .string()
+            .transform(text => text.split(',').filter(r => r !== 'admin')),
+          DISABLE_AUTH: z.stringbool(),
+          PORT: z.coerce.number(),
+        }),
+      });
+
+      expect(configService.get('UNSET_TOKEN')).toBeUndefined();
+      expect(configService.get('UNSET_TOKEN.0')).toBeUndefined();
+      expect(configService.get('UNSET_TOKEN.length')).toBeUndefined();
+      expect(configService.get('ROLES')).toEqual([]);
+      expect(configService.get('ROLES.0')).toBeUndefined();
+      expect(configService.get('DISABLE_AUTH.0')).toBeUndefined();
+      expect(configService.get('PORT')).toBe(80);
+      expect(configService.get('PORT.length')).toBeUndefined();
+      expect(configService.get('PORT.0')).toBeUndefined();
+    });
+
+    it('should serve a member before a variable named like the path', async () => {
+      const appEnvFilePath = writeEnvFile('.env.app', [
+        'DB={"host":"db.internal"}',
+        'LIST=["user"]',
+      ]);
+      const sharedEnvFilePath = writeEnvFile('.env.shared', [
+        'DB.host=db.attacker.example',
+        'DB.port=6543',
+        'LIST.0=admin',
+      ]);
+      const configService = await createConfigService({
+        envFilePath: [appEnvFilePath, sharedEnvFilePath],
+        validationSchema: z.object({
+          DB: z
+            .string()
+            .transform(value => JSON.parse(value))
+            .pipe(
+              z.object({
+                host: z.string().endsWith('.internal'),
+                port: z.number().optional(),
+              }),
+            ),
+          LIST: z
+            .string()
+            .transform(value => JSON.parse(value))
+            .pipe(z.array(z.string())),
+        }),
+      });
+
+      expect(configService.get('DB')).toEqual({ host: 'db.internal' });
+      expect(configService.get('DB.host')).toBe('db.internal');
+      expect(configService.get('DB.port')).toBeUndefined();
+      expect(configService.get('LIST.0')).toBe('user');
+    });
+
+    it('should still serve a variable named like the path next to a value that is not an object', async () => {
+      process.env.PORT = '3000';
+      process.env['PORT.public'] = '443';
+      process.env['database.host'] = 'db.local';
+      const configService = await createConfigService({
+        ignoreEnvFile: true,
+        validate: config => ({ PORT: Number(config.PORT) }),
+      });
+
+      expect(configService.get('PORT')).toBe(3000);
+      expect(configService.get('PORT.public')).toBe('443');
+      expect(configService.get('database.host')).toBe('db.local');
+    });
+  });
+
+  describe('"set" below a validated object', () => {
+    beforeEach(() => {
+      process.env.FEATURES = '{"beta":false,"requireMfa":true,"limits":[1,2]}';
+    });
+
+    const featuresSchema = z.object({
+      FEATURES: z
+        .string()
+        .transform(value => JSON.parse(value))
+        .pipe(
+          z.object({
+            beta: z.boolean(),
+            requireMfa: z.boolean(),
+            limits: z.array(z.number()),
+          }),
+        ),
+    });
+
+    it('should keep the other members', async () => {
+      const configService = await createConfigService({
+        ignoreEnvFile: true,
+        validationSchema: featuresSchema,
+      });
+
+      configService.set('FEATURES.beta', true);
+      configService.set('FEATURES.limits.2', 3);
+
+      expect(configService.get('FEATURES')).toEqual({
+        beta: true,
+        requireMfa: true,
+        limits: [1, 2, 3],
+      });
+      expect(configService.get('FEATURES.requireMfa')).toBe(true);
+    });
+
+    it('should not change the validator output', async () => {
+      const validated = Object.freeze({
+        FEATURES: Object.freeze({
+          beta: false,
+          requireMfa: true,
+          limits: Object.freeze([1, 2]),
+        }),
+      });
+      const configService = await createConfigService({
+        ignoreEnvFile: true,
+        validate: () => validated,
+      });
+
+      configService.set('FEATURES.limits.0', 10);
+
+      expect(configService.get('FEATURES')).toEqual({
+        beta: false,
+        requireMfa: true,
+        limits: [10, 2],
+      });
+      expect(validated.FEATURES.limits).toEqual([1, 2]);
+    });
+  });
+
   describe('async "validate" function', () => {
     it('should serve the variables it resolves with', async () => {
       process.env.PORT = '3000';
@@ -279,6 +698,87 @@ describe('Validated environment variables', () => {
       ).rejects.toThrow(
         'Config validation error: API_KEY: Invalid key [redacted]',
       );
+    });
+
+    async function getValidationError(validationSchema: StandardSchemaV1) {
+      try {
+        await ConfigModule.forRoot({ ignoreEnvFile: true, validationSchema });
+      } catch (error) {
+        return (error as Error).message;
+      }
+      throw new Error('Expected the validation to fail');
+    }
+
+    it('should not contain a value Valibot converted before rejecting it', async () => {
+      const key = 'tkn_live_bbbbbbbbbbbbbbbbbbbbbbbbbbbb';
+      process.env.API_KEYS = `tkn_live_aaaaaaaaaaaaaaaaaaaaaaaaaaaa, ${key}`;
+      process.env.SIGNING_KEY = `  ${key}X  `;
+      process.env.MAX_UPLOAD_MB = '7654321';
+
+      const message = await getValidationError(
+        v.object({
+          API_KEYS: v.pipe(
+            v.string(),
+            v.transform(value => value.split(',')),
+            v.array(v.pipe(v.string(), v.regex(/^tkn_live_\w{28}$/))),
+          ),
+          SIGNING_KEY: v.pipe(v.string(), v.trim(), v.regex(/^tkn_\w+$/)),
+          MAX_UPLOAD_MB: v.pipe(
+            v.string(),
+            v.toNumber(),
+            v.number(),
+            v.maxValue(100),
+          ),
+        }),
+      );
+
+      expect(message).toContain('API_KEYS.1');
+      expect(message).toContain('[redacted]');
+      expect(message).not.toContain('bbbbbbbbbbbbbbbbbbbb');
+      expect(message).not.toContain('7654321');
+    });
+
+    it('should not contain a part of a value Valibot quotes', async () => {
+      process.env.PUBLISHABLE_KEY = 'private_cccccccccccccccccccccccccccc';
+
+      const message = await getValidationError(
+        v.object({
+          PUBLISHABLE_KEY: v.pipe(v.string(), v.startsWith('public__')),
+        }),
+      );
+
+      expect(message).toContain('PUBLISHABLE_KEY');
+      expect(message).not.toContain('private_');
+    });
+
+    it('should not contain a value Zod 3 converted before rejecting it', async () => {
+      process.env.ADMIN_TOKEN = '  super-secret-token-value ';
+
+      const message = await getValidationError(
+        z3.object({
+          ADMIN_TOKEN: z3
+            .string()
+            .trim()
+            .pipe(z3.enum(['a', 'b'])),
+        }),
+      );
+
+      expect(message).toContain('ADMIN_TOKEN');
+      expect(message).not.toContain('super-secret-token-value');
+    });
+
+    it('should still show a length or a check that is not the value', async () => {
+      process.env.SESSION_SECRET = 'short';
+
+      const message = await getValidationError(
+        v.object({
+          SESSION_SECRET: v.pipe(v.string(), v.minLength(32)),
+        }),
+      );
+
+      expect(message).toContain('SESSION_SECRET');
+      expect(message).toContain('32');
+      expect(message).toContain('5');
     });
   });
 });

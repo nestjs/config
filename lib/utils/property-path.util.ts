@@ -117,8 +117,31 @@ export function resolveProperty(
   if (object === null || object === undefined) {
     return { found: false, value: undefined };
   }
+  return resolveKeys(object, toSegments(Object(object), path));
+}
+
+/**
+ * Splits a property path into its keys (e.g. ["database", "host"] for
+ * "database.host"), even if an object has a key named like the whole path.
+ */
+export function splitPath(path: PropertyKey): PropertyKey[] {
+  if (typeof path !== 'string') {
+    return [path];
+  }
+  const segments = toPath(path);
+  return segments.length > 1 ? segments : [path];
+}
+
+/**
+ * Resolves the keys of a property path one after another, starting from
+ * "object" (each key is looked up as is, never as a path).
+ */
+export function resolveKeys(
+  object: unknown,
+  keys: PropertyKey[],
+): { found: boolean; value: unknown } {
   let current: unknown = object;
-  for (const key of toSegments(Object(object), path)) {
+  for (const key of keys) {
     if (current === null || current === undefined) {
       return { found: false, value: undefined };
     }
@@ -129,6 +152,78 @@ export function resolveProperty(
     current = target[key];
   }
   return { found: true, value: current };
+}
+
+/**
+ * Returns whether a property path that goes through "key" is ignored by
+ * "setProperty"
+ */
+export function isUnsafeKey(key: PropertyKey): boolean {
+  return UNSAFE_KEYS.has(key);
+}
+
+/**
+ * Returns whether "value" is a plain object or an array, which "copyContainers"
+ * copies (as opposed to e.g. a class instance, whose copy could lose its
+ * private fields)
+ */
+export function isPlainContainer(value: unknown): value is object {
+  if (typeof value !== 'object' || value === null) {
+    return false;
+  }
+  const prototype = Object.getPrototypeOf(value);
+  return (
+    prototype === Object.prototype ||
+    prototype === null ||
+    (prototype === Array.prototype && Array.isArray(value))
+  );
+}
+
+/**
+ * Copies the plain objects and arrays of "value" at every level, so that the
+ * copy can be written to without changing "value" (which may be frozen).
+ * Other objects are not copied. An object that is reached more than once
+ * (e.g. a cycle) is copied once.
+ */
+export function copyContainers<T>(value: T): T {
+  const copies = new Map<object, object>();
+  const pending: object[] = [];
+  const copyOf = (source: unknown): unknown => {
+    if (!isPlainContainer(source)) {
+      return source;
+    }
+    let copy = copies.get(source);
+    if (!copy) {
+      copy = Array.isArray(source)
+        ? []
+        : (Object.create(Object.getPrototypeOf(source)) as object);
+      copies.set(source, copy);
+      pending.push(source);
+    }
+    return copy;
+  };
+  const root = copyOf(value);
+  while (pending.length > 0) {
+    const source = pending.pop()!;
+    const copy = copies.get(source)!;
+    for (const key of Reflect.ownKeys(source)) {
+      if (Array.isArray(source) && key === 'length') {
+        continue;
+      }
+      const descriptor = Object.getOwnPropertyDescriptor(source, key)!;
+      if ('value' in descriptor) {
+        descriptor.value = copyOf(descriptor.value);
+        descriptor.writable = true;
+      }
+      descriptor.configurable = true;
+      // Defined, not assigned, so that an own "__proto__" stays a key
+      Object.defineProperty(copy, key, descriptor);
+    }
+    if (Array.isArray(source)) {
+      (copy as unknown[]).length = source.length;
+    }
+  }
+  return root as T;
 }
 
 /**

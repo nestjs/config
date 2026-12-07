@@ -7,8 +7,17 @@ import {
 } from './config.constants.js';
 import { ConfigChangeEvent } from './interfaces/config-change-event.interface.js';
 import { NoInferType, Parser, Path, PathValue } from './types/index.js';
+import { isEnvVariableName } from './utils/env-variable-name.util.js';
 import { getDefaultParser } from './utils/index.js';
-import { getProperty, setProperty } from './utils/property-path.util.js';
+import {
+  copyContainers,
+  getProperty,
+  getRootKey,
+  hasOwn,
+  isPlainContainer,
+  isUnsafeKey,
+  setProperty,
+} from './utils/property-path.util.js';
 import { readEnvFiles } from './utils/read-env-files.util.js';
 import { ValidatedEnv } from './utils/validated-env.util.js';
 
@@ -182,10 +191,14 @@ export class ConfigService<
         ? undefined
         : defaultValueOrOptions;
 
-    const validatedEnvValue = this.validatedEnv?.resolve(propertyPath);
+    const validatedEnvValue = this.validatedEnv?.resolve(
+      propertyPath,
+      this._skipProcessEnv,
+    );
     if (validatedEnvValue?.found) {
-      // Variable that validation mapped to "undefined" is not looked up in
-      // process.env, which may still hold its raw value
+      // Variable that validation mapped to "undefined", or a path below a
+      // validated variable that its value lacks, is not looked up in
+      // process.env, which may still hold the raw value
       return isUndefined(validatedEnvValue.value)
         ? (defaultValue as T)
         : (validatedEnvValue.value as T);
@@ -288,6 +301,7 @@ export class ConfigService<
       typeof propertyPath === 'string'
         ? this.getInterpolatedEnv(propertyPath, String(value))
         : new Map<string, string>();
+    this.copyValidatedVariable(propertyPath);
     setProperty(this.internalConfig, propertyPath, value);
 
     if (typeof propertyPath === 'string') {
@@ -391,6 +405,11 @@ export class ConfigService<
     propertyPath: KeyOf<K>,
     defaultValue: any,
   ): T | undefined {
+    // process.env would return the value of another variable (e.g. "A" for
+    // "A\0B"), which may be one validation converted or removed
+    if (typeof propertyPath === 'string' && !isEnvVariableName(propertyPath)) {
+      return undefined;
+    }
     if (this.isCacheEnabled && this.cache.has(propertyPath)) {
       const cachedValue = this.getFromCache(propertyPath, defaultValue);
       return !isUndefined(cachedValue) ? cachedValue : defaultValue;
@@ -401,6 +420,30 @@ export class ConfigService<
     }
 
     return processValue as unknown as T;
+  }
+
+  /**
+   * Copies the validated object or array that a path goes through (e.g.
+   * "FEATURES" for "FEATURES.beta") to the internal configuration, where
+   * "set" writes, so that "get" keeps serving its other members. The
+   * validator's output itself is not changed.
+   */
+  private copyValidatedVariable(propertyPath: KeyOf<K>): void {
+    if (typeof propertyPath !== 'string') {
+      return;
+    }
+    const root = getRootKey(this.internalConfig, propertyPath);
+    if (
+      root === propertyPath ||
+      isUnsafeKey(root) ||
+      hasOwn(this.internalConfig, root)
+    ) {
+      return;
+    }
+    const validated = this.validatedEnv?.resolve(root, this._skipProcessEnv);
+    if (validated?.found && isPlainContainer(validated.value)) {
+      this.internalConfig[root as string] = copyContainers(validated.value);
+    }
   }
 
   private getFromInternalConfig<T = any>(
@@ -428,6 +471,10 @@ export class ConfigService<
   }
 
   private setEnv(key: string, value: string): void {
+    // process.env would assign another variable (e.g. "A" for "A\0B")
+    if (!isEnvVariableName(key)) {
+      return;
+    }
     process.env[key] = value;
     // Objects that "expandVariables.processEnv" of a "forRoot" call named
     const expansionEnvs = new Set(
@@ -519,6 +566,6 @@ export class ConfigService<
     if (this.isCacheEnabled) {
       this.setInCacheIfDefined(key as KeyOf<K>, value);
     }
-    this.validatedEnv?.update(key, value);
+    this.validatedEnv?.update(key, value, this._skipProcessEnv);
   }
 }

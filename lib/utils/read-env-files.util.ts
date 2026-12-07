@@ -23,11 +23,14 @@ export function readEnvFiles(
       if (key === '__proto__' || hasOwn(config, key)) {
         continue;
       }
-      // process.env cuts a value off at a NUL character, so what is
+      // process.env cuts a name or a value off at a NUL character, so what is
       // validated would not be what the application gets
-      if (typeof value === 'string' && value.includes('\0')) {
+      if (
+        key.includes('\0') ||
+        (typeof value === 'string' && value.includes('\0'))
+      ) {
         throw new Error(
-          `Environment variable "${key}" in "${envFilePath}" contains a NUL character`,
+          `Environment variable ${JSON.stringify(key)} in "${envFilePath}" contains a NUL character`,
         );
       }
       config[key] = value;

@@ -1,7 +1,8 @@
 import { INestApplication } from '@nestjs/common';
 import { Test } from '@nestjs/testing';
 import { fileURLToPath } from 'node:url';
-import { ConfigService } from '../../lib/index.js';
+import { z } from 'zod/v4';
+import { ConfigModule, ConfigService } from '../../lib/index.js';
 import { AppModule } from '../src/app.module.js';
 
 const envValidFilePath = fileURLToPath(new URL('.env.valid', import.meta.url));
@@ -85,5 +86,21 @@ describe('Schema validation', () => {
 
     const configService = app.get(ConfigService);
     expect(typeof configService.get('PORT')).toEqual('number');
+  });
+
+  it(`should refuse a "validate" function combined with a "validationSchema"`, async () => {
+    const schemaRef = z.object({ SESSION_TTL: z.coerce.number().max(86400) });
+    delete process.env.SESSION_TTL;
+
+    await expect(
+      ConfigModule.forRoot({
+        ignoreEnvFile: true,
+        validationSchema: schemaRef,
+        validate: config => config,
+      }),
+    ).rejects.toThrow(
+      'The "validate" and "validationSchema" options of "ConfigModule.forRoot()" cannot be used together',
+    );
+    expect(process.env.SESSION_TTL).toBeUndefined();
   });
 });
