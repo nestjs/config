@@ -59,7 +59,7 @@
     "husky": "9.1.7",
     "joi": "18.3.2",
     "lint-staged": "17.7.1",
-    "oxlint": "1.98.0",
+    "oxlint": "1.99.0",
     "prettier": "3.10.3",
     "reflect-metadata": "0.2.2",
     "release-it": "21.3.0",
