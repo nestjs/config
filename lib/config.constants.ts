@@ -6,6 +6,7 @@ export const CONFIGURATION_TOKEN = 'CONFIGURATION_TOKEN';
 export const CONFIGURATION_LOADER = 'CONFIGURATION_LOADER';
 export const VALIDATED_ENV_LOADER = 'VALIDATED_ENV_LOADER';
 export const CONFIGURATION_LOADED = Symbol('CONFIGURATION_LOADED');
+export const LOAD_FACTORY_ENV = Symbol('LOAD_FACTORY_ENV');
 // Value unique to a "forRoot" call (or a "forFeature" factory), so that Nest's
 // "deep-hash" module ids, which can't see into the providers' factories,
 // don't merge different calls into one module
