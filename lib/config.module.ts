@@ -109,7 +109,7 @@ export class ConfigModule {
    * When "ignoreEnvFile" is set to true, then it will resolve immediately after the
    * "ConfigModule#forRoot" method is called.
    * If "forRoot" is called more than once, it resolves once every call that is
-   * in progress has loaded its environment variables.
+   * in progress has loaded its environment variables, or failed to.
    */
   public static get envVariablesLoaded(): Promise<void> {
     return this._envVariablesLoaded.then(() => this.waitForPendingEnvLoads());
@@ -148,15 +148,16 @@ export class ConfigModule {
     options: ConfigModuleOptions = {},
   ): Promise<DynamicModule> {
     const callIndex = this.forRootCalls++;
-    const loadingEnv = Promise.resolve(this.loadEnvInOrder(options));
+    const loadingEnv = (async () => this.loadEnvInOrder(options))();
     this.pendingEnvLoads.add(loadingEnv);
     let loadedEnv: LoadedEnv;
     try {
       loadedEnv = await loadingEnv;
     } finally {
       this.pendingEnvLoads.delete(loadingEnv);
+      // Also after a failure, for "registerWhen" calls not to wait forever
+      this.environmentVariablesLoadedSignal();
     }
-    this.environmentVariablesLoadedSignal();
     return this.createDynamicModule(options, loadedEnv, callIndex);
   }
 
