@@ -74,6 +74,206 @@ describe('Validated environment variables', () => {
     });
   });
 
+  describe('with a schema that wraps or combines objects', () => {
+    const joiObject = Joi.object({
+      API_KEY: Joi.string().strip(),
+      PORT: Joi.string(),
+    });
+    const zodObject = z.object({ API_KEY: z.string(), PORT: z.string() });
+    const zod3Object = z3.object({ API_KEY: z3.string(), PORT: z3.string() });
+    const removeKey = ({ API_KEY: _removed, ...rest }: any) => rest;
+
+    it.each<[string, StandardSchemaV1]>([
+      ['Joi alternatives', Joi.alternatives().try(joiObject)],
+      [
+        'Joi conditional alternatives',
+        Joi.alternatives().conditional('.PORT', {
+          switch: [{ is: '3000', then: joiObject }],
+          otherwise: Joi.object({ PORT: Joi.string() }),
+        }),
+      ],
+      [
+        'Joi when()',
+        Joi.object({ PORT: Joi.string() }).when('.PORT', {
+          is: '3000',
+          then: Joi.object({ API_KEY: Joi.string().strip() }),
+        }),
+      ],
+      ['Zod transform()', zodObject.transform(removeKey)],
+      [
+        'Zod pipe()',
+        zodObject.pipe(z.object({ PORT: z.string() }) as z.ZodType<any, any>),
+      ],
+      [
+        'Zod preprocess()',
+        z.preprocess(value => value, zodObject.transform(removeKey)),
+      ],
+      [
+        'Zod intersection',
+        z
+          .object({ API_KEY: z.string() })
+          .and(z.object({ PORT: z.string() }))
+          .transform(removeKey),
+      ],
+      [
+        'Zod union',
+        z.union([zodObject, zodObject.readonly()]).transform(removeKey),
+      ],
+      ['Zod lazy()', z.lazy(() => zodObject).transform(removeKey)],
+      ['Zod 3 transform()', zod3Object.brand('Env').transform(removeKey)],
+      ['Zod 3 pipe()', zod3Object.pipe(z3.object({ PORT: z3.string() }))],
+      [
+        'Valibot intersect()',
+        v.pipe(
+          v.intersect([
+            v.object({ API_KEY: v.string() }),
+            v.object({ PORT: v.string() }),
+          ]),
+          v.transform(removeKey),
+        ),
+      ],
+      [
+        'Valibot optional()',
+        v.pipe(
+          v.optional(v.object({ API_KEY: v.string(), PORT: v.string() })),
+          v.transform(env => removeKey(env ?? {})),
+        ),
+      ],
+      [
+        'Valibot pipe()',
+        v.pipe(
+          v.unknown(),
+          v.object({ API_KEY: v.string(), PORT: v.string() }),
+          v.transform(removeKey),
+        ),
+      ],
+    ])(
+      'should not restore a variable the schema removes (%s)',
+      async (_, validationSchema) => {
+        const configService = await createConfigService({
+          envFilePath: writeEnvFile('.env', [
+            'API_KEY=secret',
+            'PORT=3000',
+            'UNDECLARED=1',
+          ]),
+          validationSchema,
+        });
+
+        expect(configService.get('API_KEY')).toBeUndefined();
+        expect(process.env.API_KEY).toBeUndefined();
+        expect(configService.get('PORT')).toBe('3000');
+        expect(configService.get('UNDECLARED')).toBe('1');
+      },
+    );
+
+    it.each<[string, StandardSchemaV1]>([
+      [
+        'Joi alternatives',
+        Joi.alternatives().try(
+          Joi.object({ TOKEN: Joi.string().required() }),
+          Joi.object({ PASSWORD: Joi.string().required() }),
+        ),
+      ],
+      [
+        'Joi object without keys and when()',
+        Joi.object().when('.PORT', {
+          is: '3000',
+          then: Joi.object({ TOKEN: Joi.string() }),
+        }),
+      ],
+      [
+        'Zod loose object with transform()',
+        z.looseObject({ TOKEN: z.string() }).transform(env => env),
+      ],
+      [
+        'Zod union of loose objects',
+        z.union([
+          z.looseObject({ PASSWORD: z.string() }),
+          z.looseObject({ TOKEN: z.string() }),
+        ]),
+      ],
+      [
+        'Zod 3 passthrough() with transform()',
+        z3
+          .object({ TOKEN: z3.string() })
+          .passthrough()
+          .transform(env => env),
+      ],
+      [
+        'Valibot intersect()',
+        v.intersect([
+          v.looseObject({ TOKEN: v.string() }),
+          v.looseObject({ PORT: v.string() }),
+        ]),
+      ],
+      [
+        'Valibot variant()',
+        v.variant('PORT', [
+          v.looseObject({ PORT: v.literal('3000'), TOKEN: v.string() }),
+        ]),
+      ],
+    ])(
+      'should only serve declared variables of process.env with "skipProcessEnv" (%s)',
+      async (_, validationSchema) => {
+        process.env.CLOUD_SECRET = 'secret';
+        process.env.TOKEN = 'token';
+        const configService = await createConfigService({
+          envFilePath: writeEnvFile('.env', ['PORT=3000']),
+          skipProcessEnv: true,
+          validationSchema,
+        });
+
+        expect(configService.get('CLOUD_SECRET')).toBeUndefined();
+        expect(configService.get('TOKEN')).toBe('token');
+        expect(configService.get('PORT')).toBe('3000');
+      },
+    );
+
+    it('should serve a variable that a transform adds with "skipProcessEnv"', async () => {
+      process.env.DB_URL = 'raw';
+      process.env.DB_HOST = 'localhost';
+      const configService = await createConfigService({
+        ignoreEnvFile: true,
+        skipProcessEnv: true,
+        validationSchema: z
+          .object({ DB_HOST: z.string() })
+          .transform(env => ({ ...env, DB_URL: `postgres://${env.DB_HOST}` })),
+      });
+
+      expect(configService.get('DB_URL')).toBe('postgres://localhost');
+    });
+
+    it('should keep a variable that only another option of a union declares', async () => {
+      const configService = await createConfigService({
+        envFilePath: writeEnvFile('.env', ['DB_KIND=a', 'A_URL=1', 'B_URL=2']),
+        validationSchema: z.discriminatedUnion('DB_KIND', [
+          z.object({ DB_KIND: z.literal('a'), A_URL: z.string() }),
+          z.object({ DB_KIND: z.literal('b'), B_URL: z.string() }),
+        ]),
+      });
+
+      expect(configService.get('A_URL')).toBe('1');
+      expect(configService.get('B_URL')).toBe('2');
+    });
+
+    it('should serve what a schema with unknown keys returns', async () => {
+      process.env.TOKEN = 'token';
+      const configService = await createConfigService({
+        ignoreEnvFile: true,
+        skipProcessEnv: true,
+        validationSchema: {
+          '~standard': {
+            version: 1,
+            vendor: 'custom',
+            validate: value => ({ value }),
+          },
+        },
+      });
+
+      expect(configService.get('TOKEN')).toBe('token');
+    });
+  });
+
   it('should not restore a variable the schema strips', async () => {
     const envFilePath = writeEnvFile('.env', [
       'ALLOW_INSECURE_COOKIES=true',

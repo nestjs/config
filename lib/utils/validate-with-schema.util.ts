@@ -1,5 +1,5 @@
 import type { StandardSchemaV1 } from '@standard-schema/spec';
-import { getProperty } from './property-path.util.js';
+import { getProperty, hasOwn } from './property-path.util.js';
 
 /**
  * Joi defaults to `allowUnknown: false` and `abortEarly: true`, which would
@@ -69,26 +69,128 @@ function toValidationResult(
 }
 
 /**
- * Returns the names of the variables an object schema declares, or
- * `undefined` if they can't be told from the schema (e.g. a Zod object
- * wrapped in a "transform").
+ * Returns the names of the variables a schema declares, or `undefined` if they
+ * can't be told from the schema (e.g. an Arktype one). Looks into the schemas
+ * that wrap or combine objects (e.g. a Zod object followed by a "transform").
+ * "output" is what the schema returned, which tells the options of a union
+ * that matched from the others.
  */
 export function getDeclaredKeys(
   schema: StandardSchemaV1,
+  output: Record<string, any>,
 ): Set<string> | undefined {
-  const untypedSchema = schema as any;
   try {
     const keys =
       schema['~standard'].vendor === 'joi'
-        ? untypedSchema.describe?.().keys
-        : // Zod and Valibot objects
-          (untypedSchema.shape ?? untypedSchema.entries);
-    return keys && typeof keys === 'object'
-      ? new Set(Object.keys(keys))
-      : undefined;
+        ? getJoiKeys((schema as any).describe())
+        : getObjectKeys(schema, output);
+    return keys && new Set(keys);
   } catch {
     return undefined;
   }
+}
+
+/**
+ * Returns the keys of a Joi schema description, including the ones that only
+ * some of its alternatives or conditions declare
+ */
+function getJoiKeys(description: any): string[] | undefined {
+  const getBranchKeys = (branch: any): (string[] | undefined)[] =>
+    [
+      branch.schema,
+      branch.then,
+      branch.otherwise,
+      // Conditions of a "switch"
+      ...(branch.switch ?? []).flatMap((item: any) => [
+        item.then,
+        item.otherwise,
+      ]),
+    ]
+      .filter(Boolean)
+      .map(getJoiKeys);
+
+  if (description?.type === 'alternatives') {
+    return mergeKeys((description.matches ?? []).flatMap(getBranchKeys));
+  }
+  if (description?.type !== 'object') {
+    return undefined;
+  }
+  const conditionalKeys = (description.whens ?? [])
+    .flatMap(getBranchKeys)
+    .flatMap((keys: string[] | undefined) => keys ?? []);
+  // Names that only a pattern declares can't be listed
+  return !description.keys && description.patterns
+    ? undefined
+    : [...Object.keys(description.keys ?? {}), ...conditionalKeys];
+}
+
+/**
+ * Returns the keys of a Zod or Valibot schema
+ */
+function getObjectKeys(
+  schema: any,
+  output: Record<string, any>,
+): string[] | undefined {
+  const shape = schema?.shape ?? schema?.entries;
+  if (shape && typeof shape === 'object') {
+    return Object.keys(shape);
+  }
+  // Definition of a Zod schema, Valibot has the same on the schema itself
+  const def = schema?._zod?.def ?? schema?._def ?? schema;
+  if (!def) {
+    return undefined;
+  }
+  const getKeys = (inner: unknown) => getObjectKeys(inner, output);
+
+  if (def.left && def.right) {
+    return mergeKeys([getKeys(def.left), getKeys(def.right)]);
+  }
+  if (def.in && def.out) {
+    // One of them is a function in a "transform" or "preprocess"
+    const keys = [getKeys(def.in), getKeys(def.out)].filter(Boolean);
+    return keys.length ? mergeKeys(keys) : undefined;
+  }
+  if (Array.isArray(def.options)) {
+    const options: (string[] | undefined)[] = def.options.map(getKeys);
+    const keys = mergeKeys(options);
+    // A variable that only an option that didn't match declares was not
+    // removed by the schema, it is unknown to the option that matched
+    return def.type === 'intersect'
+      ? keys
+      : keys?.filter(
+          key =>
+            hasOwn(output, key) ||
+            options.every(optionKeys => optionKeys?.includes(key)),
+        );
+  }
+  if (typeof def.getter === 'function') {
+    return getKeys(def.getter());
+  }
+  const inner =
+    def.innerType ??
+    def.wrapped ??
+    // Zod 3 effects and branded types
+    def.schema ??
+    (typeof def.type === 'object' ? def.type : undefined);
+  if (inner) {
+    return getKeys(inner);
+  }
+  // Valibot pipe that starts with another schema (its first item is the
+  // schema without the pipe)
+  return Array.isArray(def.pipe)
+    ? def.pipe.slice(1).map(getKeys).find(Boolean)
+    : undefined;
+}
+
+/**
+ * Returns `undefined` if the keys of one of the schemas are not known
+ */
+function mergeKeys(
+  schemasKeys: (string[] | undefined)[],
+): string[] | undefined {
+  return schemasKeys.length && schemasKeys.every(keys => keys !== undefined)
+    ? schemasKeys.flat()
+    : undefined;
 }
 
 function getLibraryOptions(
