@@ -376,7 +376,7 @@ export class ConfigModule {
       return this.mergeUndeclaredVariables(
         input,
         validatedConfig,
-        getDeclaredKeys(schema),
+        getDeclaredKeys(schema, validatedConfig),
         // "skipProcessEnv" keeps undeclared variables of process.env out
         options.skipProcessEnv ? envOnlyKeys : new Set(),
         undeclaredKeys,
@@ -631,8 +631,12 @@ export class ConfigModule {
     // Filled in with the variables of the result the schema doesn't declare
     undeclaredKeys: Set<string>,
   ): Record<string, any> {
+    // A value that is not the one of the input was made by the schema (e.g. a
+    // variable that a "transform" adds), so it isn't an undeclared variable
+    // that the schema passed through
     const isDeclared = (key: string) =>
-      declaredKeys ? declaredKeys.has(key) : hasOwn(output, key);
+      declaredKeys?.has(key) ||
+      (hasOwn(output, key) && (!declaredKeys || output[key] !== input[key]));
     const merged: Record<string, any> = {};
     for (const [key, value] of Object.entries(input)) {
       if (isDeclared(key)) {

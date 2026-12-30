@@ -70,6 +70,8 @@ export interface ConfigModuleOptions<
    * Variables declared by the `validationSchema` are still served (validated), even if they come from process.env.
    * A variable it doesn't declare is served only if its value comes from the .env file, not if a predefined
    * variable with a different value takes precedence over it.
+   * If the declared variables can't be told from the schema (e.g. an Arktype one, or a Joi object with only a
+   * `pattern()`), whatever it returns is served.
    * With a `validate` function, whatever it returns is served, so it should only return the variables it validates.
    * It applies to the application's `ConfigService`, so also to the variables other `forRoot()` calls validate.
    * @default false
